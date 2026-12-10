@@ -398,17 +398,15 @@ function Write-RobloxMcpLauncher {
 
     # Studio writes the real mcp.bat when it installs and opens once. This
     # placeholder starts Studio's own MCP binary if it is there, and says so
-    # when it is not.
-    # The percent signs are doubled on purpose: the file is a .bat, so the
-    # batch variables need the doubled form here.
+    # when it is not. These strings go into the .bat file as they are.
     $lines = @(
         '@echo off',
         'rem Placeholder made by the free Windows VM setup.',
         'rem Roblox Studio writes its own mcp.bat once Studio is installed and opened.',
         'setlocal enabledelayedexpansion',
-        'for /d %%%%D in ("%%LOCALAPPDATA%%\Roblox\Versions\version-*") do (',
-        '  if exist "%%%%D\StudioMCP.exe" (',
-        '    "%%%%D\StudioMCP.exe" %%*',
+        'for /d %%D in ("%LOCALAPPDATA%\Roblox\Versions\version-*") do (',
+        '  if exist "%%D\StudioMCP.exe" (',
+        '    "%%D\StudioMCP.exe" %*',
         '    exit /b !ERRORLEVEL!',
         '  )',
         ')',
