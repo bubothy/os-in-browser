@@ -270,12 +270,16 @@ jobs:
             --repo "kingdudely/os-in-browser" \
             --pattern "$ZIP_NAME"
 
-          unzip -q "$ZIP_NAME" || {
-            status=$?
-            if [ "$status" -ne 1 ]; then
-              exit "$status"
-            fi
-          }
+          if [ ! -f "$ZIP_NAME" ]; then
+            echo "::error::Could not download ${ZIP_NAME} from release ${RELEASE_TAG}."
+            exit 1
+          fi
+
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            powershell -NoProfile -Command "Expand-Archive -LiteralPath '${ZIP_NAME}' -DestinationPath . -Force"
+          else
+            unzip -q "$ZIP_NAME"
+          fi
 
       - name: Run remote desktop
         env:
