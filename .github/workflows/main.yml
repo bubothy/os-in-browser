@@ -37,14 +37,20 @@ jobs:
       name: ${{ github.run_id }}
 
     permissions:
-      contents: read
+      contents: write
       deployments: write
+      actions: write
 
     env:
       PORT: 8080
       GITHUB_TOKEN: ${{ github.token }}
+      PLACE_SYNC_TAG: place-sync
+      PLACE_SYNC_INTERVAL: "240"
 
     steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
       - name: Start tunnel
         id: tunnel
         env:
@@ -281,6 +287,21 @@ jobs:
             unzip -q "$ZIP_NAME"
           fi
 
+      - name: Install the Windows tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          ./setup/install-tools.ps1
+
+      - name: Restore the last Roblox place
+        if: runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          ./sync/place-sync.ps1 -Mode Restore -Tag $env:PLACE_SYNC_TAG
+
       - name: Run remote desktop
         env:
           TUNNEL_URL: ${{ steps.tunnel.outputs.url }}
@@ -300,6 +321,15 @@ jobs:
               ;;
 
             Windows)
+              # Save the newest Studio place every few minutes, in the background.
+              # The job can be cancelled at any moment, so this timer, not the
+              # last step, is what keeps the place.
+              powershell -NoProfile -ExecutionPolicy Bypass \
+                -File ./sync/place-sync.ps1 \
+                -Mode Watch \
+                -Tag "${PLACE_SYNC_TAG}" \
+                -IntervalSeconds "${PLACE_SYNC_INTERVAL}" &
+
               ./os-in-browser-win32-x64/os-in-browser.exe
 
               ;;
@@ -311,3 +341,24 @@ jobs:
               ;;
 
           esac
+
+      # A bonus save when the job ends on its own. A cancelled job does not run it.
+      - name: Save the Roblox place now
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          if (Test-Path ./sync/place-sync.ps1) {
+            ./sync/place-sync.ps1 -Mode Save -Tag $env:PLACE_SYNC_TAG
+          }
+
+      - name: Show the place sync log
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          if (Test-Path ./place/sync.log) {
+            Get-Content ./place/sync.log -Tail 200
+          } else {
+            Write-Host 'No place sync log. The sync did not run.'
+          }
