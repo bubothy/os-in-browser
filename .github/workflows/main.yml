@@ -47,48 +47,30 @@ jobs:
     steps:
       - name: Start tunnel
         id: tunnel
-        env:
-          METRICS_URL: "localhost:8081"
         run: |
-          case "$RUNNER_OS" in
-            Windows)
-              CLOUDFLARED=./cloudflared.exe
+          : > tunnel.log
 
-              curl -fsSL \
-                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" \
-                -o "${CLOUDFLARED}"
-              ;;
+          ssh \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o ServerAliveInterval=30 \
+            -R "80:localhost:${PORT}" \
+            nokey@localhost.run > tunnel.log 2>&1 &
 
-            Linux)
-              CLOUDFLARED=./cloudflared
-
-              curl -fsSL \
-                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
-                -o "${CLOUDFLARED}"
-              ;;
-
-            macOS)
-              CLOUDFLARED=./cloudflared
-
-              curl -fsSL \
-                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz" |
-                tar -xz
-              ;;
-          esac
-
-          chmod +x "${CLOUDFLARED}"
-
-          "${CLOUDFLARED}" tunnel \
-            --metrics="${METRICS_URL}" \
-            --url "http://localhost:${PORT}" &
-
-          until JSON="$(curl -sS "${METRICS_URL}/quicktunnel")"; do
-            sleep 0.1
+          TUNNEL_URL=""
+          for _ in $(seq 1 60); do
+            TUNNEL_URL="$(grep -oE 'https://[A-Za-z0-9]+\.lhr\.life' tunnel.log | head -n1 || true)"
+            [ -n "$TUNNEL_URL" ] && break
+            sleep 1
           done
 
-          HOSTNAME="$(jq -r '.hostname' <<< "${JSON}")"
-          TUNNEL_URL="https://${HOSTNAME}"
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "::error::localhost.run did not return an address. The log is below."
+            cat tunnel.log || true
+            exit 1
+          fi
 
+          echo "Open: ${TUNNEL_URL}"
           echo "url=${TUNNEL_URL}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Ubuntu desktop and audio
@@ -250,5 +232,7 @@ jobs:
             macOS)
               chmod +x ./os-in-browser.app/Contents/MacOS/os-in-browser
               ./os-in-browser.app/Contents/MacOS/os-in-browser --disable-features=MacCatapLoopbackAudioForScreenShare
+
               ;;
+
           esac
