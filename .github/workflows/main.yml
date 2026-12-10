@@ -47,26 +47,82 @@ jobs:
     steps:
       - name: Start tunnel
         id: tunnel
+        env:
+          METRICS_URL: "localhost:8081"
         run: |
-          : > tunnel.log
-
-          ssh \
-            -o StrictHostKeyChecking=no \
-            -o UserKnownHostsFile=/dev/null \
-            -o ServerAliveInterval=30 \
-            -R "80:localhost:${PORT}" \
-            nokey@localhost.run > tunnel.log 2>&1 &
-
           TUNNEL_URL=""
-          for _ in $(seq 1 60); do
-            TUNNEL_URL="$(grep -oE 'https://[A-Za-z0-9]+\.lhr\.life' tunnel.log | head -n1 || true)"
-            [ -n "$TUNNEL_URL" ] && break
-            sleep 1
-          done
+
+          case "$RUNNER_OS" in
+            Windows)
+              CLOUDFLARED=./cloudflared.exe
+              ASSET=cloudflared-windows-amd64.exe
+              ;;
+
+            Linux)
+              CLOUDFLARED=./cloudflared
+              ASSET=cloudflared-linux-amd64
+              ;;
+
+            *)
+              CLOUDFLARED=""
+              ASSET=""
+              ;;
+          esac
+
+          if [ -n "$ASSET" ] && curl -fsSL \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/${ASSET}" \
+            -o "$CLOUDFLARED"; then
+            chmod +x "$CLOUDFLARED" || true
+
+            for attempt in 1 2 3; do
+              echo "Cloudflare attempt ${attempt}"
+              : > cloudflared.log
+              "$CLOUDFLARED" tunnel --no-autoupdate \
+                --metrics="$METRICS_URL" \
+                --url "http://localhost:${PORT}" > cloudflared.log 2>&1 &
+              CF_PID=$!
+
+              for _ in $(seq 1 30); do
+                JSON="$(curl -sS -m 2 "http://${METRICS_URL}/quicktunnel" 2>/dev/null || true)"
+                HOSTNAME_="$(printf '%s' "${JSON:-}" | jq -r '.hostname // empty' 2>/dev/null || true)"
+                if [ -n "${HOSTNAME_:-}" ]; then
+                  TUNNEL_URL="https://${HOSTNAME_}"
+                  break
+                fi
+                kill -0 "$CF_PID" 2>/dev/null || break
+                sleep 1
+              done
+
+              if [ -n "$TUNNEL_URL" ]; then
+                break
+              fi
+
+              kill "$CF_PID" 2>/dev/null || true
+              tail -5 cloudflared.log || true
+              sleep 15
+            done
+          fi
 
           if [ -z "$TUNNEL_URL" ]; then
-            echo "::error::localhost.run did not return an address. The log is below."
-            cat tunnel.log || true
+            echo "Cloudflare is busy, using pinggy"
+            : > pinggy.log
+            ssh -p 443 \
+              -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null \
+              -o ServerAliveInterval=30 \
+              -R0:localhost:${PORT} \
+              a.pinggy.io > pinggy.log 2>&1 &
+            for _ in $(seq 1 90); do
+              TUNNEL_URL="$(grep -oE 'https://[A-Za-z0-9.-]+\.(free\.pinggy\.net|run\.pinggy-free\.link)' pinggy.log | head -n1 || true)"
+              [ -n "$TUNNEL_URL" ] && break
+              sleep 1
+            done
+          fi
+
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "::error::No tunnel address. See cloudflared.log and pinggy.log."
+            cat cloudflared.log 2>/dev/null || true
+            cat pinggy.log 2>/dev/null || true
             exit 1
           fi
 
