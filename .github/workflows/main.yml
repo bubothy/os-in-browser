@@ -73,6 +73,21 @@ jobs:
           echo "Open: ${TUNNEL_URL}"
           echo "url=${TUNNEL_URL}" >> "$GITHUB_OUTPUT"
 
+      - name: Publish the link
+        env:
+          TUNNEL_URL: ${{ steps.tunnel.outputs.url }}
+        run: |
+          DEPLOYMENT_ID="$(gh api \
+            "repos/${GITHUB_REPOSITORY}/deployments?environment=${GITHUB_RUN_ID}" \
+            --jq '.[0].id')"
+
+          gh api -X POST \
+            "repos/${GITHUB_REPOSITORY}/deployments/${DEPLOYMENT_ID}/statuses" \
+            -f state=success \
+            -f environment_url="${TUNNEL_URL}" \
+            -f log_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            > /dev/null
+
       - name: Setup Ubuntu desktop and audio
         if: runner.os == 'Linux'
         run: |
