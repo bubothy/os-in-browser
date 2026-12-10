@@ -1,1 +1,372 @@
-__CONTENT_YML__
+name: Remote Desktop
+run-name: ${{ inputs.os }}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Operating system
+        type: choice
+        required: true
+        default: windows-latest
+        options:
+          - windows-latest
+          - ubuntu-latest
+          - macos-latest
+
+      username:
+        description: Username
+        type: string
+        required: true
+
+      password:
+        description: Password
+        type: string
+        required: true
+
+jobs:
+  job:
+    name: URL
+    runs-on: ${{ inputs.os }}
+
+    environment:
+      name: ${{ github.run_id }}
+
+    permissions:
+      contents: write
+      deployments: write
+      actions: write
+
+    env:
+      PORT: 8080
+      GITHUB_TOKEN: ${{ github.token }}
+      PLACE_SYNC_TAG: place-sync
+      PLACE_SYNC_INTERVAL: "240"
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Start tunnel
+        id: tunnel
+        env:
+          METRICS_URL: "localhost:8081"
+        run: |
+          TUNNEL_URL=""
+
+          case "$RUNNER_OS" in
+            Windows)
+              CLOUDFLARED=./cloudflared.exe
+              ASSET=cloudflared-windows-amd64.exe
+              ;;
+
+            Linux)
+              CLOUDFLARED=./cloudflared
+              ASSET=cloudflared-linux-amd64
+              ;;
+
+            *)
+              CLOUDFLARED=""
+              ASSET=""
+              ;;
+          esac
+
+          if [ -n "$ASSET" ] && curl -fsSL \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/${ASSET}" \
+            -o "$CLOUDFLARED"; then
+            chmod +x "$CLOUDFLARED" || true
+
+            for attempt in 1 2 3; do
+              echo "Cloudflare attempt ${attempt}"
+              : > cloudflared.log
+              "$CLOUDFLARED" tunnel --no-autoupdate \
+                --metrics="$METRICS_URL" \
+                --url "http://localhost:${PORT}" > cloudflared.log 2>&1 &
+              CF_PID=$!
+
+              for _ in $(seq 1 30); do
+                JSON="$(curl -sS -m 2 "http://${METRICS_URL}/quicktunnel" 2>/dev/null || true)"
+                HOSTNAME_="$(printf '%s' "${JSON:-}" | jq -r '.hostname // empty' 2>/dev/null || true)"
+                if [ -n "${HOSTNAME_:-}" ]; then
+                  TUNNEL_URL="https://${HOSTNAME_}"
+                  break
+                fi
+                kill -0 "$CF_PID" 2>/dev/null || break
+                sleep 1
+              done
+
+              if [ -n "$TUNNEL_URL" ]; then
+                break
+              fi
+
+              kill "$CF_PID" 2>/dev/null || true
+              tail -5 cloudflared.log || true
+              sleep 15
+            done
+          fi
+
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Cloudflare is busy, using pinggy"
+            : > pinggy.log
+            ssh -p 443 \
+              -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null \
+              -o ServerAliveInterval=30 \
+              -R0:localhost:${PORT} \
+              a.pinggy.io > pinggy.log 2>&1 &
+            for _ in $(seq 1 90); do
+              TUNNEL_URL="$(grep -oE 'https://[A-Za-z0-9.-]+\.(free\.pinggy\.net|run\.pinggy-free\.link)' pinggy.log | head -n1 || true)"
+              [ -n "$TUNNEL_URL" ] && break
+              sleep 1
+            done
+          fi
+
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "::error::No tunnel address. See cloudflared.log and pinggy.log."
+            cat cloudflared.log 2>/dev/null || true
+            cat pinggy.log 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "Open: ${TUNNEL_URL}"
+          echo "url=${TUNNEL_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the link
+        env:
+          TUNNEL_URL: ${{ steps.tunnel.outputs.url }}
+        run: |
+          DEPLOYMENT_ID="$(gh api \
+            "repos/${GITHUB_REPOSITORY}/deployments?environment=${GITHUB_RUN_ID}" \
+            --jq '.[0].id')"
+
+          gh api -X POST \
+            "repos/${GITHUB_REPOSITORY}/deployments/${DEPLOYMENT_ID}/statuses" \
+            -f state=success \
+            -f environment_url="${TUNNEL_URL}" \
+            -f log_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            > /dev/null
+
+      - name: Setup Ubuntu desktop and audio
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /var/lib/apt/lists/*
+          sudo apt-get clean
+          sudo apt-get update
+
+          sudo apt-get install -y --no-install-recommends \
+            icewm \
+            xvfb \
+            libx11-6 \
+            libxtst6 \
+            libxfixes3 \
+            pulseaudio \
+            pulseaudio-utils
+
+          read -r DISPLAY_NUMBER < <(
+            Xvfb \
+              -displayfd 1 \
+              -screen 0 1920x1080x24 \
+              +extension XTEST \
+              +extension XFIXES \
+              -nolisten tcp
+          )
+
+          export DISPLAY=":$DISPLAY_NUMBER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+
+          echo "DISPLAY=$DISPLAY" >> "$GITHUB_ENV"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+
+          pulseaudio --start --exit-idle-time=-1
+
+          pactl load-module module-null-sink \
+            sink_name=remote_desktop \
+            sink_properties=device.description=RemoteDesktop
+
+          pactl set-default-sink remote_desktop
+
+          echo "=== PulseAudio ==="
+          pactl info
+
+          echo "=== Sinks ==="
+          pactl list short sinks
+
+          echo "=== Sources ==="
+          pactl list short sources
+
+          icewm-session &
+
+      - name: Setup Windows audio
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest `
+            https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip `
+            -OutFile "$env:RUNNER_TEMP\VBCABLE.zip"
+
+          Expand-Archive `
+            "$env:RUNNER_TEMP\VBCABLE.zip" `
+            -DestinationPath "$env:RUNNER_TEMP\VBCABLE"
+
+          & "$env:RUNNER_TEMP\VBCABLE\VBCABLE_Setup_x64.exe" -i -h
+
+          Start-Service audiosrv
+
+          Install-Module AudioDeviceCmdlets -Force -Confirm:$false
+          Import-Module AudioDeviceCmdlets
+
+          $cable = Get-AudioDevice -List |
+            Where-Object { $_.Name -like "CABLE Input*" } |
+            Select-Object -First 1
+
+          if (-not $cable) {
+            Get-AudioDevice -List | Format-Table -AutoSize
+            throw "VB-CABLE playback device not found"
+          }
+
+          Set-AudioDevice -Index $cable.Index
+
+          Get-AudioDevice -Playback
+
+      - name: Resolve latest release tag
+        id: release
+        run: |
+          TAG="$(gh release view \
+            --repo "$GITHUB_REPOSITORY" \
+            --json tagName \
+            --jq .tagName 2>/dev/null \
+          || gh release view \
+            --repo "kingdudely/os-in-browser" \
+            --json tagName \
+            --jq .tagName)"
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Electron binary
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+
+          case "$RUNNER_OS" in
+            Linux)
+              ZIP_NAME="os-in-browser-linux-x64-${VERSION}.zip"
+              ;;
+
+            Windows)
+              ZIP_NAME="os-in-browser-win32-x64-${VERSION}.zip"
+              ;;
+
+            macOS)
+              ZIP_NAME="os-in-browser-darwin-arm64-${VERSION}.zip"
+              ;;
+          esac
+
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$ZIP_NAME" \
+          || gh release download "$RELEASE_TAG" \
+            --repo "kingdudely/os-in-browser" \
+            --pattern "$ZIP_NAME"
+
+          if [ ! -f "$ZIP_NAME" ]; then
+            echo "::error::Could not download ${ZIP_NAME} from release ${RELEASE_TAG}."
+            exit 1
+          fi
+
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            powershell -NoProfile -Command "Expand-Archive -LiteralPath '${ZIP_NAME}' -DestinationPath . -Force"
+          else
+            unzip -q "$ZIP_NAME"
+          fi
+
+      - name: Install the Windows tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          ./setup/install-tools.ps1
+
+      - name: Install Freebuff Desktop
+        if: runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          ./setup/install-freebuff.ps1
+
+      - name: Restore the last Roblox place
+        if: runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          ./sync/place-sync.ps1 -Mode Restore -Tag $env:PLACE_SYNC_TAG
+
+      - name: Run remote desktop
+        env:
+          TUNNEL_URL: ${{ steps.tunnel.outputs.url }}
+        run: |
+          export USERNAME=$(jq -r '.inputs.username // ""' "$GITHUB_EVENT_PATH")
+          echo "::add-mask::${USERNAME}"
+
+          export PASSWORD=$(jq -r '.inputs.password // ""' "$GITHUB_EVENT_PATH")
+          echo "::add-mask::${PASSWORD}"
+
+          case "$RUNNER_OS" in
+            Linux)
+              sudo chown root:root ./os-in-browser-linux-x64/chrome-sandbox
+              sudo chmod 4755 ./os-in-browser-linux-x64/chrome-sandbox
+              ./os-in-browser-linux-x64/os-in-browser --enable-features=PulseaudioLoopbackForScreenShare --disable-features=WebRtcAllowInputVolumeAdjustment
+
+              ;;
+
+            Windows)
+              # Save the newest Studio place every few minutes, in the background.
+              # The job can be cancelled at any moment, so this timer, not the
+              # last step, is what keeps the place.
+              powershell -NoProfile -ExecutionPolicy Bypass \
+                -File ./sync/place-sync.ps1 \
+                -Mode Watch \
+                -Tag "${PLACE_SYNC_TAG}" \
+                -IntervalSeconds "${PLACE_SYNC_INTERVAL}" &
+
+              ./os-in-browser-win32-x64/os-in-browser.exe
+
+              ;;
+
+            macOS)
+              chmod +x ./os-in-browser.app/Contents/MacOS/os-in-browser
+              ./os-in-browser.app/Contents/MacOS/os-in-browser --disable-features=MacCatapLoopbackAudioForScreenShare
+
+              ;;
+
+          esac
+
+      # A bonus save when the job ends on its own. A cancelled job does not run it.
+      - name: Save the Roblox place now
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          if (Test-Path ./sync/place-sync.ps1) {
+            ./sync/place-sync.ps1 -Mode Save -Tag $env:PLACE_SYNC_TAG
+          }
+
+      - name: Show the place sync log
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          if (Test-Path ./place/sync.log) {
+            Get-Content ./place/sync.log -Tail 200
+          } else {
+            Write-Host 'No place sync log. The sync did not run.'
+          }
