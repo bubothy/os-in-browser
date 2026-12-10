@@ -399,6 +399,8 @@ function Write-RobloxMcpLauncher {
     # Studio writes the real mcp.bat when it installs and opens once. This
     # placeholder starts Studio's own MCP binary if it is there, and says so
     # when it is not.
+    # The percent signs are doubled on purpose: the file is a .bat, so the
+    # batch variables need the doubled form here.
     $lines = @(
         '@echo off',
         'rem Placeholder made by the free Windows VM setup.',
